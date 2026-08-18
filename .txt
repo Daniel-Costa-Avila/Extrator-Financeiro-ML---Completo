@@ -1,0 +1,1895 @@
+// ==UserScript==
+// @name         Extrator Financeiro ML - Completo
+// @namespace    http://tampermonkey.net/
+// @version      3.5
+// @description  Extrai dados financeiros de todas as páginas do portal de vendedores do Mercado Livre para XLSX
+// @author       Tampermoney
+// @match        https://vendedores.mercadolivre.com.br/anuncios*
+// @match        https://www.mercadolivre.com.br/anuncios*
+// @run-at       document-idle
+// @require      https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const STORAGE_KEY = 'ml_extrator_agendamento_multi_v31';
+    let scheduleTimeout = null;
+
+    // =========================
+    // UI
+    // =========================
+    const extractBtn = document.createElement('button');
+    extractBtn.innerText = '📊 Extrair Financeiro (XLSX)';
+    extractBtn.style.cssText = `
+        position: fixed;
+        bottom: 80px;
+        right: 30px;
+        z-index: 999999;
+        padding: 12px 20px;
+        background: #107c41;
+        color: white;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+        font-weight: bold;
+        font-family: sans-serif;
+        box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+        transition: 0.3s;
+    `;
+    document.body.appendChild(extractBtn);
+
+    extractBtn.onmouseover = () => {
+        if (!extractBtn.disabled) extractBtn.style.background = '#0b5a2f';
+    };
+    extractBtn.onmouseout = () => {
+        if (!extractBtn.disabled) extractBtn.style.background = '#107c41';
+    };
+
+    const scheduleBtn = document.createElement('button');
+    scheduleBtn.innerText = '⏰ Agendar Extração';
+    scheduleBtn.style.cssText = `
+        position: fixed;
+        bottom: 25px;
+        right: 30px;
+        z-index: 999999;
+        padding: 12px 20px;
+        background: #2563eb;
+        color: white;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+        font-weight: bold;
+        font-family: sans-serif;
+        box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+        transition: 0.3s;
+    `;
+    document.body.appendChild(scheduleBtn);
+
+    scheduleBtn.onmouseover = () => {
+        if (!scheduleBtn.disabled) scheduleBtn.style.background = '#1d4ed8';
+    };
+    scheduleBtn.onmouseout = () => {
+        if (!scheduleBtn.disabled) scheduleBtn.style.background = '#2563eb';
+    };
+
+    const panel = document.createElement('div');
+    panel.style.cssText = `
+        position: fixed;
+        bottom: 75px;
+        right: 30px;
+        z-index: 1000000;
+        width: 360px;
+        background: white;
+        color: #111827;
+        border: 1px solid #d1d5db;
+        border-radius: 12px;
+        box-shadow: 0 8px 24px rgba(0,0,0,0.18);
+        padding: 16px;
+        font-family: sans-serif;
+        display: none;
+    `;
+    panel.innerHTML = `
+        <div style="font-size: 16px; font-weight: bold; margin-bottom: 12px;">
+            Agendar extração recorrente
+        </div>
+
+        <label style="display:block; font-size: 13px; margin-bottom: 6px;">
+            Horário
+        </label>
+        <input id="ml-schedule-time" type="time" style="
+            width: 100%;
+            box-sizing: border-box;
+            padding: 8px;
+            border: 1px solid #d1d5db;
+            border-radius: 8px;
+            margin-bottom: 12px;
+        " />
+
+        <label style="display:block; font-size: 13px; margin-bottom: 6px;">
+            Dias da semana
+        </label>
+
+        <div id="ml-weekdays" style="
+            display:grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 8px;
+            margin-bottom: 12px;
+            font-size: 13px;
+        ">
+            <label><input type="checkbox" value="0"> Domingo</label>
+            <label><input type="checkbox" value="1"> Segunda</label>
+            <label><input type="checkbox" value="2"> Terça</label>
+            <label><input type="checkbox" value="3"> Quarta</label>
+            <label><input type="checkbox" value="4"> Quinta</label>
+            <label><input type="checkbox" value="5"> Sexta</label>
+            <label><input type="checkbox" value="6"> Sábado</label>
+        </div>
+
+        <div id="ml-schedule-status" style="
+            font-size: 12px;
+            color: #374151;
+            margin-bottom: 12px;
+            line-height: 1.4;
+        ">
+            Nenhum agendamento ativo.
+        </div>
+
+        <div style="display:flex; gap:8px; justify-content:flex-end; flex-wrap: wrap;">
+            <button id="ml-schedule-cancel" style="
+                padding: 8px 12px;
+                background: #dc2626;
+                color: white;
+                border: none;
+                border-radius: 8px;
+                cursor: pointer;
+            ">Cancelar agendamento</button>
+
+            <button id="ml-schedule-save" style="
+                padding: 8px 12px;
+                background: #2563eb;
+                color: white;
+                border: none;
+                border-radius: 8px;
+                cursor: pointer;
+            ">Salvar</button>
+        </div>
+    `;
+    document.body.appendChild(panel);
+
+    const timeInput = panel.querySelector('#ml-schedule-time');
+    const statusBox = panel.querySelector('#ml-schedule-status');
+    const saveBtn = panel.querySelector('#ml-schedule-save');
+    const cancelBtn = panel.querySelector('#ml-schedule-cancel');
+    const weekdayInputs = Array.from(panel.querySelectorAll('#ml-weekdays input[type="checkbox"]'));
+
+    scheduleBtn.onclick = () => {
+        panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+        carregarAgendamentoNoFormulario();
+        atualizarStatusAgendamento();
+    };
+
+    // =========================
+    // Helpers
+    // =========================
+    function extrairNumero(str) {
+        if (str === null || str === undefined || str === '') return 0;
+
+        const texto = String(str).trim();
+
+        const limpo = texto
+            .replace(/[^\d,.-]/g, '')
+            .replace(/\.(?=\d{3}(\D|$))/g, '')
+            .replace(',', '.');
+
+        return parseFloat(limpo) || 0;
+    }
+
+    function formatarDataHoraLocal(dateObj) {
+        if (!(dateObj instanceof Date) || isNaN(dateObj.getTime())) return 'Data inválida';
+        return dateObj.toLocaleString('pt-BR');
+    }
+
+    function nomesDiasSelecionados(days) {
+        const nomes = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+        return days.map(d => nomes[d]).join(', ');
+    }
+
+    function obterAgendamento() {
+        try {
+            const raw = localStorage.getItem(STORAGE_KEY);
+            return raw ? JSON.parse(raw) : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function salvarAgendamento(config) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    }
+
+    function limparAgendamento() {
+        localStorage.removeItem(STORAGE_KEY);
+        if (scheduleTimeout) {
+            clearTimeout(scheduleTimeout);
+            scheduleTimeout = null;
+        }
+        atualizarStatusAgendamento();
+    }
+
+    function carregarAgendamentoNoFormulario() {
+        const agendamento = obterAgendamento();
+        if (!agendamento) return;
+
+        timeInput.value = agendamento.time || '';
+
+        const selectedDays = Array.isArray(agendamento.days) ? agendamento.days : [];
+        weekdayInputs.forEach(input => {
+            input.checked = selectedDays.includes(Number(input.value));
+        });
+    }
+
+    function obterDiasSelecionadosDoFormulario() {
+        return weekdayInputs
+            .filter(input => input.checked)
+            .map(input => Number(input.value))
+            .sort((a, b) => a - b);
+    }
+
+    function calcularProximaExecucao(config) {
+        if (!config || !config.time || !Array.isArray(config.days) || config.days.length === 0) {
+            return null;
+        }
+
+        const [hourStr, minuteStr] = config.time.split(':');
+        const hour = Number(hourStr);
+        const minute = Number(minuteStr);
+
+        if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null;
+
+        const agora = new Date();
+
+        for (let offset = 0; offset < 14; offset++) {
+            const candidato = new Date(agora);
+            candidato.setSeconds(0, 0);
+            candidato.setDate(agora.getDate() + offset);
+            candidato.setHours(hour, minute, 0, 0);
+
+            if (!config.days.includes(candidato.getDay())) continue;
+            if (candidato > agora) return candidato;
+        }
+
+        return null;
+    }
+
+    function atualizarStatusAgendamento() {
+        const agendamento = obterAgendamento();
+
+        if (!agendamento || !agendamento.time || !Array.isArray(agendamento.days) || !agendamento.days.length) {
+            statusBox.innerHTML = 'Nenhum agendamento ativo.';
+            scheduleBtn.innerText = '⏰ Agendar Extração';
+            return;
+        }
+
+        const proximaExecucao = calcularProximaExecucao(agendamento);
+
+        if (!proximaExecucao) {
+            statusBox.innerHTML = 'Agendamento inválido.';
+            scheduleBtn.innerText = '⏰ Agendar Extração';
+            return;
+        }
+
+        const diffMs = proximaExecucao.getTime() - Date.now();
+        const diffMin = Math.floor(diffMs / 60000);
+
+        statusBox.innerHTML = `
+            Dias: <b>${nomesDiasSelecionados(agendamento.days)}</b><br>
+            Horário: <b>${agendamento.time}</b><br>
+            Próxima execução: <b>${formatarDataHoraLocal(proximaExecucao)}</b><br>
+            Falta aproximadamente <b>${diffMin} min</b>.
+        `;
+
+        scheduleBtn.innerText = '⏰ Extração Agendada';
+    }
+
+    function programarExecucao() {
+        const agendamento = obterAgendamento();
+        if (!agendamento) return;
+
+        if (scheduleTimeout) {
+            clearTimeout(scheduleTimeout);
+            scheduleTimeout = null;
+        }
+
+        const proximaExecucao = calcularProximaExecucao(agendamento);
+
+        if (!proximaExecucao) {
+            console.warn('Agendamento inválido, limpando...');
+            limparAgendamento();
+            return;
+        }
+
+        const delay = proximaExecucao.getTime() - Date.now();
+
+        if (delay <= 0) {
+            executarExtracao().finally(() => {
+                programarExecucao();
+            });
+            return;
+        }
+
+        scheduleTimeout = setTimeout(async () => {
+            console.log('Executando extração agendada...');
+            await executarExtracao();
+            programarExecucao();
+        }, delay);
+
+        atualizarStatusAgendamento();
+    }
+
+    function aguardar(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    function normalizarChaveCampo(chave) {
+        return String(chave || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-z0-9]/gi, '')
+            .toLowerCase();
+    }
+
+    function valorPrimitivoUtil(valor) {
+        if (typeof valor === 'string' || typeof valor === 'number') {
+            const texto = String(valor).trim();
+            return texto ? valor : null;
+        }
+
+        if (Array.isArray(valor)) {
+            for (const item of valor) {
+                const encontrado = valorPrimitivoUtil(item);
+                if (encontrado !== null) return encontrado;
+            }
+        }
+
+        if (valor && typeof valor === 'object') {
+            for (const chave of ['value', 'id', 'name', 'text', 'label', 'amount']) {
+                if (Object.prototype.hasOwnProperty.call(valor, chave)) {
+                    const encontrado = valorPrimitivoUtil(valor[chave]);
+                    if (encontrado !== null) return encontrado;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    function buscarValorPorChaves(obj, chaves, profundidadeMaxima = 8) {
+        if (!obj || typeof obj !== 'object') return null;
+
+        const procuradas = new Set(chaves.map(normalizarChaveCampo));
+        const fila = [{ valor: obj, profundidade: 0 }];
+        const vistos = new WeakSet();
+
+        while (fila.length) {
+            const atual = fila.shift();
+            const valor = atual.valor;
+            const profundidade = atual.profundidade;
+
+            if (!valor || typeof valor !== 'object' || vistos.has(valor)) continue;
+            vistos.add(valor);
+
+            for (const [chave, conteudo] of Object.entries(valor)) {
+                if (procuradas.has(normalizarChaveCampo(chave))) {
+                    const primitivo = valorPrimitivoUtil(conteudo);
+                    if (primitivo !== null) return primitivo;
+                }
+
+                if (profundidade < profundidadeMaxima && conteudo && typeof conteudo === 'object') {
+                    fila.push({ valor: conteudo, profundidade: profundidade + 1 });
+                }
+            }
+        }
+
+        return null;
+    }
+
+    function coletarMlbsProfundos(obj, encontrados = new Set(), vistos = new WeakSet(), profundidade = 0) {
+        if (obj == null || profundidade > 14) return encontrados;
+
+        if (typeof obj === 'string' || typeof obj === 'number') {
+            const matches = String(obj).toUpperCase().match(/\bMLB\d{5,}\b/g) || [];
+            matches.forEach(id => encontrados.add(id));
+            return encontrados;
+        }
+
+        if (typeof obj !== 'object' || vistos.has(obj)) return encontrados;
+        vistos.add(obj);
+
+        if (Array.isArray(obj)) {
+            obj.forEach(item => coletarMlbsProfundos(item, encontrados, vistos, profundidade + 1));
+            return encontrados;
+        }
+
+        for (const [chave, valor] of Object.entries(obj)) {
+            const matchesChave = String(chave).toUpperCase().match(/\bMLB\d{5,}\b/g) || [];
+            matchesChave.forEach(id => encontrados.add(id));
+            coletarMlbsProfundos(valor, encontrados, vistos, profundidade + 1);
+        }
+
+        return encontrados;
+    }
+
+    function localizarObjetoDoItem(obj, mlb) {
+        if (!obj || typeof obj !== 'object' || !mlb) return null;
+
+        const alvo = String(mlb).toUpperCase();
+        const vistos = new WeakSet();
+        let melhor = null;
+        let melhorScore = -1;
+
+        function visitar(valor, profundidade = 0) {
+            if (!valor || typeof valor !== 'object' || vistos.has(valor) || profundidade > 14) return;
+            vistos.add(valor);
+
+            if (!Array.isArray(valor)) {
+                let score = 0;
+                const chavesNormalizadas = Object.keys(valor).map(normalizarChaveCampo);
+
+                for (const [chave, conteudo] of Object.entries(valor)) {
+                    const chaveTexto = String(chave).toUpperCase();
+                    const conteudoTexto = (typeof conteudo === 'string' || typeof conteudo === 'number')
+                        ? String(conteudo).toUpperCase()
+                        : '';
+
+                    if (chaveTexto === alvo || chaveTexto.includes(alvo)) score += 12;
+                    if (conteudoTexto === alvo) score += 30;
+                    else if (conteudoTexto.includes(alvo)) score += 8;
+
+                    if (['id', 'itemid', 'item_id', 'meliid', 'listingid'].includes(normalizarChaveCampo(chave)) && conteudoTexto === alvo) {
+                        score += 30;
+                    }
+                }
+
+                if (chavesNormalizadas.some(chave => ['title', 'titulo', 'name'].includes(chave))) score += 3;
+                if (chavesNormalizadas.some(chave => ['price', 'preco', 'amount'].includes(chave))) score += 3;
+                if (chavesNormalizadas.some(chave => ['sku', 'sellersku', 'sellercustomfield'].includes(chave))) score += 3;
+                if (chavesNormalizadas.some(chave => ['permalink', 'link', 'url'].includes(chave))) score += 2;
+
+                if (score > melhorScore) {
+                    melhor = valor;
+                    melhorScore = score;
+                }
+            }
+
+            if (Array.isArray(valor)) {
+                valor.forEach(item => visitar(item, profundidade + 1));
+            } else {
+                Object.values(valor).forEach(item => visitar(item, profundidade + 1));
+            }
+        }
+
+        visitar(obj, 0);
+        return melhorScore > 0 ? melhor : null;
+    }
+
+    function mapearListingType(tipo) {
+        const valor = normalizarTexto(tipo);
+        if (!valor) return '';
+        if (valor.includes('gold_pro') || valor === 'premium') return 'Premium';
+        if (valor.includes('gold_special') || valor.includes('classico') || valor.includes('clássico')) return 'Clássico';
+        return detectarTipoPorTextoLivre(valor);
+    }
+
+    function extrairTituloGenerico(obj) {
+        const valor = buscarValorPorChaves(obj, ['title', 'titulo', 'item_title', 'itemTitle', 'name'], 7);
+        const texto = textoSeguro(valor);
+        if (!texto || /^MLB\d+$/i.test(texto)) return '';
+        return texto;
+    }
+
+    function extrairSkuGenerico(obj) {
+        const valor = buscarValorPorChaves(
+            obj,
+            ['seller_sku', 'sellerSku', 'sku', 'skuDescription', 'seller_custom_field', 'sellerCustomField', 'internal_code'],
+            9
+        );
+        return textoSeguro(valor).replace(/^SKU\s*:?[ ]*/i, '');
+    }
+
+    function coletarTextosDePreco(valor, acc = [], vistos = new WeakSet(), profundidade = 0, caminho = '') {
+        if (valor == null || profundidade > 10) return acc;
+
+        const caminhoNormalizado = normalizarChaveCampo(caminho);
+        if (/(voce|recebe|costs|custos|fee|tarifa|comissao|aprazo2)/i.test(caminhoNormalizado)) {
+            return acc;
+        }
+
+        if (typeof valor === 'string' || typeof valor === 'number') {
+            const texto = textoSeguro(valor);
+            if (texto && !/voce\s+recebe/i.test(normalizarTexto(texto))) acc.push(texto);
+            return acc;
+        }
+
+        if (typeof valor !== 'object' || vistos.has(valor)) return acc;
+        vistos.add(valor);
+
+        if (Array.isArray(valor)) {
+            valor.forEach((item, indice) => coletarTextosDePreco(item, acc, vistos, profundidade + 1, `${caminho}[${indice}]`));
+            return acc;
+        }
+
+        for (const [chave, conteudo] of Object.entries(valor)) {
+            const chaveNormalizada = normalizarChaveCampo(chave);
+            if (/aprazo2|voce|recebe|costs|custos|fee|tarifa|comissao/i.test(chaveNormalizada)) continue;
+            if (/promoc|discount|finalprice|^aprazo$/i.test(chaveNormalizada)) acc.push(textoSeguro(chave));
+            coletarTextosDePreco(conteudo, acc, vistos, profundidade + 1, `${caminho}.${chave}`);
+        }
+
+        return acc;
+    }
+
+    function extrairValoresMonetarios(texto) {
+        const resultados = [];
+        const fonte = String(texto || '');
+        const regex = /(?:R\$|\$)?\s*((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{2})?)/gi;
+        let match;
+
+        while ((match = regex.exec(fonte)) !== null) {
+            const numero = extrairNumero(match[1]);
+            if (numero > 0) resultados.push(numero);
+        }
+
+        return resultados;
+    }
+
+    function extrairPrecoPromocionalDeTexto(texto) {
+        const original = textoSeguro(texto);
+        if (!original) return 0;
+
+        const normalizado = normalizarTexto(original);
+        if (normalizado.includes('voce recebe')) return 0;
+
+        const padraoDeA = /em\s+promo(?:c|ç)(?:a|ã)o\s+de\s*(?:r\$|\$)?\s*((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{2})?)\s+a\s*(?:r\$|\$)?\s*((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{2})?)/i;
+        const matchDeA = original.match(padraoDeA);
+        if (matchDeA) return extrairNumero(matchDeA[2]);
+
+        const padraoA = /em\s+promo(?:c|ç)(?:a|ã)o\s+a\s*(?:r\$|\$)?\s*((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{2})?)/i;
+        const matchA = original.match(padraoA);
+        if (matchA) return extrairNumero(matchA[1]);
+
+        const padraoAPrazo = /(?:^|\b)a\s+prazo(?!\s*2)\b[^\d]{0,40}(?:r\$|\$)?\s*((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{2})?)/i;
+        const matchAPrazo = original.match(padraoAPrazo);
+        if (matchAPrazo) return extrairNumero(matchAPrazo[1]);
+
+        if (/promo(?:c|ç)(?:a|ã)o/i.test(original)) {
+            const valores = extrairValoresMonetarios(original);
+            if (valores.length) return valores[valores.length - 1];
+        }
+
+        return 0;
+    }
+
+    function extrairPrecoPromocionalDeBloco(bloco) {
+        if (bloco == null) return 0;
+
+        const textos = coletarTextosDePreco(bloco);
+        const textoUnificado = textos.join(' ');
+
+        const porTextoUnificado = extrairPrecoPromocionalDeTexto(textoUnificado);
+        if (porTextoUnificado > 0) return porTextoUnificado;
+
+        for (const texto of textos) {
+            const preco = extrairPrecoPromocionalDeTexto(texto);
+            if (preco > 0) return preco;
+        }
+
+        return 0;
+    }
+
+    function extrairPrecoGenerico(obj) {
+        if (!obj || typeof obj !== 'object') return 0;
+
+        const blocosPromocionais = [
+            buscarValorPorChaves(obj, ['promotional_price', 'promotionalPrice'], 9),
+            buscarValorPorChaves(obj, ['discount_price', 'discountPrice'], 9),
+            buscarValorPorChaves(obj, ['final_price', 'finalPrice'], 9),
+            buscarValorPorChaves(obj, ['price_title', 'priceTitle'], 9)
+        ];
+
+        for (const bloco of blocosPromocionais) {
+            const preco = extrairPrecoPromocionalDeBloco(bloco);
+            if (preco > 0) return preco;
+        }
+
+        return extrairPrecoPromocionalDeBloco(obj);
+    }
+
+    function extrairLinkGenerico(obj, mlb) {
+        const candidatos = [
+            buscarValorPorChaves(obj, ['permalink'], 8),
+            buscarValorPorChaves(obj, ['item_url', 'itemUrl'], 8),
+            buscarValorPorChaves(obj, ['link', 'url'], 8)
+        ];
+
+        for (const candidato of candidatos) {
+            const texto = textoSeguro(candidato);
+            if (/^https?:\/\//i.test(texto) && (!mlb || texto.toUpperCase().includes(String(mlb).toUpperCase()))) {
+                return texto;
+            }
+        }
+
+        return '';
+    }
+
+    function extrairTipoGenerico(obj) {
+        const listingType = buscarValorPorChaves(
+            obj,
+            ['listing_type_id', 'listingTypeId', 'listing_type', 'listingType'],
+            9
+        );
+        return mapearListingType(listingType);
+    }
+
+    function flattenBricks(brick, state = {}) {
+        if (!brick) return state;
+
+        if (brick.id) {
+            state[brick.id] = brick;
+        }
+
+        if (Array.isArray(brick.bricks)) {
+            brick.bricks.forEach(child => flattenBricks(child, state));
+        }
+
+        if (Array.isArray(brick.components)) {
+            brick.components.forEach(child => flattenBricks(child, state));
+        }
+
+        return state;
+    }
+
+    function getRowIdsFromState(state) {
+        const candidatos = [
+            state['rows']?.data?.ids,
+            state['items']?.data?.ids,
+            state['list_rows']?.data?.ids,
+            state['list']?.data?.ids
+        ];
+
+        for (const arr of candidatos) {
+            if (Array.isArray(arr) && arr.length) return arr;
+        }
+
+        const ids = Object.keys(state).filter(key => /^MLB\d+/i.test(key));
+        return ids.length ? ids : [];
+    }
+
+    function obterLinkAnuncio(mlb, itemData) {
+        return (
+            itemData?.permalink ||
+            itemData?.link ||
+            itemData?.url ||
+            `https://produto.mercadolivre.com.br/${mlb}`
+        );
+    }
+
+    function normalizarTexto(str) {
+        return String(str || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+    }
+
+    function textoSeguro(v) {
+        return String(v || '').replace(/\s+/g, ' ').trim();
+    }
+
+    function coletarStringsProfundas(obj, acc = [], vistos = new WeakSet(), profundidade = 0) {
+        if (obj == null || profundidade > 6) return acc;
+
+        if (typeof obj === 'string' || typeof obj === 'number' || typeof obj === 'boolean') {
+            const valor = textoSeguro(obj);
+            if (valor) acc.push(valor);
+            return acc;
+        }
+
+        if (typeof obj !== 'object') return acc;
+        if (vistos.has(obj)) return acc;
+        vistos.add(obj);
+
+        if (Array.isArray(obj)) {
+            obj.forEach(item => coletarStringsProfundas(item, acc, vistos, profundidade + 1));
+            return acc;
+        }
+
+        Object.keys(obj).forEach(chave => {
+            acc.push(textoSeguro(chave));
+            coletarStringsProfundas(obj[chave], acc, vistos, profundidade + 1);
+        });
+
+        return acc;
+    }
+
+    function detectarTipoPorTextoLivre(texto) {
+        const t = normalizarTexto(texto);
+
+        if (!t) return '';
+
+        if (/\bclassico\b|\bclassica\b|\bclássico\b|\bclássica\b/.test(t)) {
+            return 'Clássico';
+        }
+
+        if (/\bpremium\b/.test(t)) {
+            return 'Premium';
+        }
+
+        return '';
+    }
+
+    function obterTextoCandidatos(itemData, state, mlb) {
+        const fontes = [
+            itemData,
+            itemData?.table,
+            itemData?.shipping,
+            itemData?.sale_fee,
+            state[mlb],
+            state[`${mlb}-row`],
+            state[`title-${mlb}`]?.data,
+            state[`subtitle-${mlb}`]?.data,
+            state[`channel-${mlb}`]?.data,
+            state[`price-${mlb}`]?.data,
+            state[`pricing-${mlb}`]?.data,
+            state[`description-${mlb}`]?.data,
+            state[`listing_type-${mlb}`]?.data,
+            state[`type-${mlb}`]?.data
+        ];
+
+        const textos = [];
+        fontes.forEach(f => coletarStringsProfundas(f, textos));
+
+        return textos.filter(Boolean);
+    }
+
+    function detectarCanalBase(itemData, state, mlb, domInfo = null) {
+        const textos = obterTextoCandidatos(itemData, state, mlb);
+
+        if (domInfo?.canal) {
+            textos.push(domInfo.canal);
+        }
+
+        const texto = normalizarTexto(textos.join(' | '));
+
+        if (texto.includes('repetido') || texto.includes('canal repetido')) {
+            return 'REPETIDO';
+        }
+
+        return 'Mercado Livre Principal';
+    }
+
+    function detectarTipoAnuncio(itemData, state, mlb, domInfo = null) {
+        const candidatosOrdenados = [];
+
+        if (domInfo?.tipoAnuncio) candidatosOrdenados.push(domInfo.tipoAnuncio);
+
+        const textos = obterTextoCandidatos(itemData, state, mlb);
+        candidatosOrdenados.push(...textos);
+
+        for (const candidato of candidatosOrdenados) {
+            const tipo = detectarTipoPorTextoLivre(candidato);
+            if (tipo) return tipo;
+        }
+
+        return '';
+    }
+
+    function montarCanalFinal(canalBase, tipoAnuncio) {
+        const base = textoSeguro(canalBase);
+        const tipo = textoSeguro(tipoAnuncio);
+
+        if (!base) return '';
+        if (!tipo) return base;
+
+        return `${base} - ${tipo}`;
+    }
+
+    function extrairTextosDiretos(el) {
+        if (!el) return [];
+
+        const resultados = [];
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                const valor = textoSeguro(node.nodeValue);
+                if (!valor) return NodeFilter.FILTER_REJECT;
+                const pai = node.parentElement;
+                if (pai && ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(pai.tagName)) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+
+        while (walker.nextNode()) {
+            resultados.push(textoSeguro(walker.currentNode.nodeValue));
+        }
+
+        return resultados;
+    }
+
+    function extrairTipoEnvioDoElemento(el) {
+        if (!el) {
+            return { tipoAnuncio: '' };
+        }
+
+        const textos = extrairTextosDiretos(el);
+        const tokensRelevantes = [];
+
+        for (const t of textos) {
+            const n = normalizarTexto(t);
+
+            if (
+                n === 'premium' ||
+                n === 'classico' ||
+                n === 'clássico' ||
+                n.includes('combine a entrega') ||
+                n.includes('a pagar r$')
+            ) {
+                tokensRelevantes.push(textoSeguro(t));
+            }
+        }
+
+        const textoAgrupado = textoSeguro(tokensRelevantes.join(' | ') || el.innerText || '');
+        const tipoAnuncio = detectarTipoPorTextoLivre(textoAgrupado);
+
+        return { tipoAnuncio };
+    }
+
+    function obterElementoLinhaPorMlb(mlb) {
+        if (!mlb) return null;
+
+        const seletores = [
+            `[href*="${mlb}"]`,
+            `[data-id="${mlb}"]`,
+            `[data-testid*="${mlb}"]`
+        ];
+
+        for (const seletor of seletores) {
+            const alvo = document.querySelector(seletor);
+            if (!alvo) continue;
+
+            const linha =
+                alvo.closest('[role="row"]') ||
+                alvo.closest('tr') ||
+                alvo.closest('article') ||
+                alvo.closest('li') ||
+                alvo.closest('div');
+
+            if (linha) return linha;
+        }
+
+        const todos = Array.from(document.querySelectorAll('div, tr, article, li'));
+        return todos.find(el => el && el.innerText && el.innerText.includes(mlb)) || null;
+    }
+
+    function capturarDomInfoPorMlb(mlb) {
+        const linha = obterElementoLinhaPorMlb(mlb);
+
+        if (!linha) {
+            return {
+                mlb,
+                tipoAnuncio: '',
+                canal: '',
+                origem: ''
+            };
+        }
+
+        const infoTipo = extrairTipoEnvioDoElemento(linha);
+
+        return {
+            mlb,
+            tipoAnuncio: infoTipo.tipoAnuncio || '',
+            canal: 'Mercado Livre Principal',
+            origem: 'DOM por MLB'
+        };
+    }
+
+    function capturarMapaDomPorOrdem(mlbsDaPagina) {
+        const mapa = new Map();
+
+        if (!Array.isArray(mlbsDaPagina) || !mlbsDaPagina.length) {
+            return mapa;
+        }
+
+        const candidatos = Array.from(document.querySelectorAll('tr, article, li, div'))
+            .filter(el => {
+                const txt = textoSeguro(el.innerText);
+                if (!txt) return false;
+                return (
+                    txt.includes('Premium') ||
+                    txt.includes('Clássico') ||
+                    txt.includes('Classico') ||
+                    txt.includes('Combine a entrega')
+                );
+            })
+            .slice(0, 200);
+
+        const linhasProvaveis = [];
+        const usados = new Set();
+
+        for (const el of candidatos) {
+            const linha =
+                el.closest('[role="row"]') ||
+                el.closest('tr') ||
+                el.closest('article') ||
+                el.closest('li') ||
+                el;
+
+            if (!linha || usados.has(linha)) continue;
+
+            const txt = textoSeguro(linha.innerText);
+            if (!txt) continue;
+
+            const score =
+                (txt.includes('Premium') ? 2 : 0) +
+                (txt.includes('Clássico') || txt.includes('Classico') ? 2 : 0) +
+                (txt.includes('Combine a entrega') ? 1 : 0) +
+                (txt.includes('A pagar R$') ? 1 : 0) +
+                (txt.includes('SKU') ? 1 : 0);
+
+            if (score >= 2) {
+                usados.add(linha);
+                linhasProvaveis.push(linha);
+            }
+        }
+
+        if (!linhasProvaveis.length) return mapa;
+
+        for (let i = 0; i < mlbsDaPagina.length && i < linhasProvaveis.length; i++) {
+            const mlb = mlbsDaPagina[i];
+            const linha = linhasProvaveis[i];
+            const infoTipo = extrairTipoEnvioDoElemento(linha);
+
+            mapa.set(mlb, {
+                mlb,
+                tipoAnuncio: infoTipo.tipoAnuncio || '',
+                canal: 'Mercado Livre Principal',
+                origem: 'DOM por ordem'
+            });
+        }
+
+        return mapa;
+    }
+
+    function obterDomInfo(mlb, mapaDomOrdem) {
+        const porMlb = capturarDomInfoPorMlb(mlb);
+
+        if (porMlb?.tipoAnuncio) {
+            return porMlb;
+        }
+
+        if (mapaDomOrdem && mapaDomOrdem.has(mlb)) {
+            return mapaDomOrdem.get(mlb);
+        }
+
+        return {
+            mlb,
+            tipoAnuncio: '',
+            canal: 'Mercado Livre Principal',
+            origem: ''
+        };
+    }
+
+    function extrairPreco(itemData, state, mlb) {
+        const priceBlock =
+            state[`price-${mlb}`]?.data ||
+            state[`pricing-${mlb}`]?.data ||
+            itemData?.price ||
+            {};
+
+        // Regra obrigatória: a coluna Preço usa somente o valor promocional final
+        // exibido no bloco "em promoção ..." / "A prazo". O bloco "Você recebe"
+        // e os custos/tarifas de pricingVisibility.detail.costs são ignorados.
+        const blocosPermitidos = [
+            priceBlock?.title,
+            priceBlock?.subtitle,
+            priceBlock?.pricingVisibility?.title,
+            priceBlock?.pricingVisibility?.subtitle,
+            priceBlock?.promotionalPrice,
+            priceBlock?.promotional_price,
+            priceBlock?.discountPrice,
+            priceBlock?.discount_price
+        ];
+
+        for (const bloco of blocosPermitidos) {
+            const preco = extrairPrecoPromocionalDeBloco(bloco);
+            if (preco > 0) return preco;
+        }
+
+        return 0;
+    }
+
+    function parseItem(mlb, state, mapaDomOrdem = null, jsonCompleto = null) {
+        const contextoGenerico = localizarObjetoDoItem(jsonCompleto, mlb) || {};
+        const itemState = state[mlb] || contextoGenerico || {};
+        const itemData = itemState.data || contextoGenerico.data || contextoGenerico || {};
+
+        const titulo = textoSeguro(
+            itemData?.table?.title ||
+            itemData?.title ||
+            state[`title-${mlb}`]?.data?.value ||
+            extrairTituloGenerico(contextoGenerico) ||
+            'Sem título'
+        );
+
+        const domInfo = obterDomInfo(mlb, mapaDomOrdem);
+        const canalBase = detectarCanalBase(itemData, state, mlb, domInfo);
+
+        if (canalBase === 'REPETIDO') {
+            return null;
+        }
+
+        let codigoInterno =
+            state[`description-${mlb}`]?.data?.skuDescription ||
+            itemData?.sku ||
+            itemData?.seller_sku ||
+            itemData?.sellerSku ||
+            extrairSkuGenerico(contextoGenerico) ||
+            '';
+
+        codigoInterno = String(codigoInterno || '').replace(/^SKU\s*:?[ ]*/i, '').trim();
+
+        const tipoAnuncio =
+            detectarTipoAnuncio(itemData, state, mlb, domInfo) ||
+            extrairTipoGenerico(contextoGenerico);
+
+        const canalFinal = montarCanalFinal(canalBase, tipoAnuncio);
+        const preco =
+            extrairPreco(itemData, state, mlb) ||
+            extrairPrecoGenerico(contextoGenerico);
+
+        const link =
+            extrairLinkGenerico(contextoGenerico, mlb) ||
+            obterLinkAnuncio(mlb, itemData);
+
+        return {
+            'Id no canal': mlb,
+            'Codigo interno': codigoInterno || '',
+            'Canal': canalFinal || canalBase,
+            'Título': titulo,
+            'Preço': preco || '',
+            'Link': link
+        };
+    }
+
+    function montarEndpointsPagina(paginaAtual) {
+        const origem = window.location.origin;
+        const endpoints = [];
+        const usados = new Set();
+
+        function adicionar(url) {
+            if (!url || usados.has(url)) return;
+            usados.add(url);
+            endpoints.push(url);
+        }
+
+        try {
+            const recursos = performance.getEntriesByType('resource') || [];
+
+            for (const recurso of recursos) {
+                try {
+                    const url = new URL(recurso.name, origem);
+                    const alvo = `${url.pathname}${url.search}`;
+
+                    if (!/mercadolivre\.com\.br$/i.test(url.hostname)) continue;
+                    if (!url.pathname.includes('/anuncios')) continue;
+                    if (!/(api|items|listing|list)/i.test(alvo)) continue;
+                    if (/\.(js|css|png|jpg|jpeg|svg|woff2?|map)(\?|$)/i.test(url.pathname)) continue;
+
+                    let paginavel = false;
+
+                    if (url.searchParams.has('page')) {
+                        url.searchParams.set('page', String(paginaAtual));
+                        paginavel = true;
+                    }
+
+                    if (url.searchParams.has('offset')) {
+                        const limite = Number(url.searchParams.get('limit')) || 50;
+                        url.searchParams.set('offset', String((paginaAtual - 1) * limite));
+                        paginavel = true;
+                    }
+
+                    if (url.searchParams.has('init')) {
+                        url.searchParams.set('init', paginaAtual === 1 ? 'true' : 'false');
+                    }
+
+                    if (paginaAtual === 1 || paginavel) adicionar(url.toString());
+                } catch {
+                    // Recurso inválido; ignora.
+                }
+            }
+        } catch {
+            // Performance API indisponível; usa endpoints conhecidos abaixo.
+        }
+
+        adicionar(`${origem}/anuncios/api/items?page=${paginaAtual}`);
+        adicionar(`${origem}/anuncios/lista/api/items?filters=OMNI_ACTIVE%7COMNI_INACTIVE%7CCHANNEL_NO_PROXIMITY_AND_NO_MP_MERCHANTS&init=false&page=${paginaAtual}&pageId=ml&sort=DEFAULT&subViewId=marketplace&viewId=listing`);
+        adicionar(`${origem}/anuncios/api/listings?page=${paginaAtual}`);
+        adicionar(`${origem}/anuncios/lista/api/listings?page=${paginaAtual}&pageId=ml&viewId=listing`);
+
+        if (origem !== 'https://www.mercadolivre.com.br') {
+            adicionar(`https://www.mercadolivre.com.br/anuncios/api/items?page=${paginaAtual}`);
+            adicionar(`https://www.mercadolivre.com.br/anuncios/lista/api/items?filters=OMNI_ACTIVE%7COMNI_INACTIVE%7CCHANNEL_NO_PROXIMITY_AND_NO_MP_MERCHANTS&init=false&page=${paginaAtual}&pageId=ml&sort=DEFAULT&subViewId=marketplace&viewId=listing`);
+        }
+
+        return endpoints;
+    }
+
+    async function buscarPagina(paginaAtual) {
+        const endpoints = montarEndpointsPagina(paginaAtual);
+
+        for (const url of endpoints) {
+            try {
+                const resposta = await fetch(url, {
+                    method: 'GET',
+                    credentials: 'include',
+                    cache: 'no-store',
+                    headers: {
+                        'accept': 'application/json, text/plain, */*',
+                        'x-requested-with': 'XMLHttpRequest'
+                    }
+                });
+
+                if (!resposta.ok) {
+                    console.warn(`Endpoint retornou ${resposta.status}:`, url);
+                    continue;
+                }
+
+                const texto = await resposta.text();
+                if (!texto || !/^[\s]*[\[{]/.test(texto)) {
+                    console.warn('Endpoint não retornou JSON:', url);
+                    continue;
+                }
+
+                const json = JSON.parse(texto);
+                const ids = Array.from(coletarMlbsProfundos(json));
+
+                if (!ids.length) {
+                    console.warn('JSON sem IDs MLB:', url);
+                    continue;
+                }
+
+                return { url, json };
+            } catch (err) {
+                console.warn('Falha no endpoint:', url, err);
+            }
+        }
+
+        return null;
+    }
+
+    function extrairMlbDeElemento(el) {
+        if (!el) return '';
+
+        const fontes = [
+            el.getAttribute?.('href'),
+            el.getAttribute?.('data-id'),
+            el.getAttribute?.('data-item-id'),
+            el.getAttribute?.('data-testid'),
+            el.id,
+            el.textContent
+        ];
+
+        for (const fonte of fontes) {
+            const match = String(fonte || '').toUpperCase().match(/\bMLB\d{5,}\b/);
+            if (match) return match[0];
+        }
+
+        return '';
+    }
+
+    function obterContainerDomDoItem(el, mlb) {
+        const seletorForte = [
+            '[data-testid*="item"]',
+            '[data-testid*="row"]',
+            '[role="row"]',
+            'tr',
+            'article',
+            'li'
+        ].join(',');
+
+        const forte = el.closest?.(seletorForte);
+        if (forte) return forte;
+
+        let atual = el;
+        let melhor = el;
+
+        for (let i = 0; i < 8 && atual; i++, atual = atual.parentElement) {
+            const texto = textoSeguro(atual.innerText);
+            const ids = texto.match(/\bMLB\d{5,}\b/gi) || [];
+
+            if (texto.length >= 20 && texto.length <= 2500 && ids.length <= 3) {
+                melhor = atual;
+                if (texto.toUpperCase().includes(mlb)) return atual;
+            }
+        }
+
+        return melhor;
+    }
+
+    function extrairItemDoDom(el, mlb) {
+        const linha = obterContainerDomDoItem(el, mlb);
+        const texto = textoSeguro(linha?.innerText || el?.innerText || '');
+        const linhas = String(linha?.innerText || el?.innerText || '')
+            .split(/\n+/)
+            .map(textoSeguro)
+            .filter(Boolean);
+
+        const links = Array.from(linha?.querySelectorAll?.('a[href]') || []);
+        const linkMlb = links.find(a => String(a.href || '').toUpperCase().includes(mlb)) || el.closest?.('a[href]');
+
+        const candidatosTitulo = [
+            ...Array.from(linha?.querySelectorAll?.('[data-testid*="title"], h1, h2, h3, [class*="title"]') || []).map(n => textoSeguro(n.innerText)),
+            ...links.map(a => textoSeguro(a.innerText)),
+            ...linhas
+        ].filter(t => t && !/^MLB\d+$/i.test(t) && !/^SKU\b/i.test(t) && !/^R\$/i.test(t));
+
+        const titulo = candidatosTitulo
+            .filter(t => t.length >= 4 && t.length <= 300)
+            .sort((a, b) => b.length - a.length)[0] || 'Sem título';
+
+        let sku = '';
+        for (const linhaTexto of linhas) {
+            const match = linhaTexto.match(/(?:SKU|C[oó]digo\s+interno|Refer[eê]ncia)\s*:?[ ]*([A-Z0-9][A-Z0-9._\-/ ]{0,80})/i);
+            if (match) {
+                sku = textoSeguro(match[1]);
+                break;
+            }
+        }
+
+        let preco = 0;
+        const elementosPreco = Array.from(linha?.querySelectorAll?.('[data-testid*="price"], [class*="price"]') || []);
+
+        for (const elementoPreco of elementosPreco) {
+            const textoPreco = textoSeguro(elementoPreco.innerText);
+            if (/voce\s+recebe/i.test(normalizarTexto(textoPreco))) continue;
+            preco = extrairPrecoPromocionalDeTexto(textoPreco);
+            if (preco > 0) break;
+        }
+
+        if (!preco) {
+            preco = extrairPrecoPromocionalDeTexto(linhas.join(' '));
+        }
+
+        const tipo = detectarTipoPorTextoLivre(texto) || mapearListingType(texto);
+
+        return {
+            'Id no canal': mlb,
+            'Codigo interno': sku,
+            'Canal': montarCanalFinal('Mercado Livre Principal', tipo),
+            'Título': titulo,
+            'Preço': preco || '',
+            'Link': linkMlb?.href || `https://produto.mercadolivre.com.br/${mlb}`
+        };
+    }
+
+    function coletarItensDomAtuais() {
+        const candidatos = Array.from(document.querySelectorAll('a[href], [data-id], [data-item-id], [data-testid]'));
+        const mapa = new Map();
+
+        for (const el of candidatos) {
+            const mlb = extrairMlbDeElemento(el);
+            if (!mlb || mapa.has(mlb)) continue;
+            mapa.set(mlb, extrairItemDoDom(el, mlb));
+        }
+
+        return Array.from(mapa.values());
+    }
+
+    async function coletarPaginaViaDom() {
+        const mapa = new Map();
+        let posicao = 0;
+        let alturaAnterior = 0;
+        let estabilidade = 0;
+
+        for (let rodada = 0; rodada < 45; rodada++) {
+            coletarItensDomAtuais().forEach(item => mapa.set(item['Id no canal'], item));
+
+            const altura = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+            const passo = Math.max(Math.floor(window.innerHeight * 0.8), 500);
+            const chegouAoFim = posicao + window.innerHeight >= altura - 100;
+
+            if (chegouAoFim) {
+                if (altura === alturaAnterior) estabilidade++;
+                else estabilidade = 0;
+
+                if (estabilidade >= 2) break;
+                await aguardar(800);
+            } else {
+                posicao = Math.min(posicao + passo, altura);
+                window.scrollTo({ top: posicao, behavior: 'auto' });
+                await aguardar(350);
+            }
+
+            alturaAnterior = altura;
+        }
+
+        coletarItensDomAtuais().forEach(item => mapa.set(item['Id no canal'], item));
+        return Array.from(mapa.values());
+    }
+
+    function obterAssinaturaItens(itens) {
+        return Array.from(new Set(
+            (Array.isArray(itens) ? itens : [])
+                .map(item => textoSeguro(item?.['Id no canal']).toUpperCase())
+                .filter(Boolean)
+        )).sort().join('|');
+    }
+
+    function elementoVisivel(el) {
+        if (!el || !el.isConnected) return false;
+
+        const estilo = window.getComputedStyle(el);
+        if (estilo.display === 'none' || estilo.visibility === 'hidden' || Number(estilo.opacity) === 0) {
+            return false;
+        }
+
+        const retangulo = el.getBoundingClientRect();
+        return retangulo.width > 0 && retangulo.height > 0;
+    }
+
+    function obterElementoClicavel(el) {
+        if (!el) return null;
+        if (el.matches?.('a, button')) return el;
+        return el.querySelector?.('a, button') || el.closest?.('a, button') || el;
+    }
+
+    function obterContainerPaginacao() {
+        const seletores = [
+            'nav[aria-label*="pag" i]',
+            '[role="navigation"][aria-label*="pag" i]',
+            '.andes-pagination',
+            '[data-testid*="pagination" i]',
+            '[class*="pagination" i]'
+        ];
+
+        for (const seletor of seletores) {
+            const candidatos = Array.from(document.querySelectorAll(seletor));
+            const visivel = candidatos.find(elementoVisivel);
+            if (visivel) return visivel;
+        }
+
+        return null;
+    }
+
+    function localizarBotaoProximaPagina() {
+        const container = obterContainerPaginacao();
+        const raizes = container ? [container, document] : [document];
+        const seletores = [
+            'a[rel="next"]',
+            'button[rel="next"]',
+            '.andes-pagination__button--next a',
+            '.andes-pagination__button--next button',
+            '.andes-pagination__button--next',
+            '[data-testid="pagination-next"]',
+            '[data-testid="pagination-next-button"]',
+            '[data-testid*="pagination"][data-testid*="next"]',
+            'a[aria-label*="Próxima" i]',
+            'button[aria-label*="Próxima" i]',
+            'a[aria-label*="Seguinte" i]',
+            'button[aria-label*="Seguinte" i]',
+            'a[title*="Próxima" i]',
+            'button[title*="Próxima" i]'
+        ];
+
+        for (const raiz of raizes) {
+            for (const seletor of seletores) {
+                for (const encontrado of raiz.querySelectorAll(seletor)) {
+                    const clicavel = obterElementoClicavel(encontrado);
+                    if (clicavel && elementoVisivel(clicavel)) return clicavel;
+                }
+            }
+        }
+
+        const candidatos = Array.from((container || document).querySelectorAll('a, button'))
+            .filter(elementoVisivel)
+            .map(el => {
+                const texto = normalizarTexto([
+                    el.innerText,
+                    el.textContent,
+                    el.getAttribute('aria-label'),
+                    el.getAttribute('title'),
+                    el.getAttribute('data-testid'),
+                    el.className,
+                    el.parentElement?.className
+                ].filter(Boolean).join(' '));
+
+                let score = 0;
+                if (/\b(proxima|proximo|seguinte|next)\b/.test(texto)) score += 10;
+                if (/pagination/.test(texto)) score += 4;
+                if (/button--next|pagination-next/.test(texto)) score += 8;
+                if ((el.getAttribute('rel') || '').toLowerCase() === 'next') score += 20;
+                if (container && container.contains(el)) score += 4;
+
+                return { el, score };
+            })
+            .filter(item => item.score > 0)
+            .sort((a, b) => b.score - a.score);
+
+        return candidatos[0]?.el || null;
+    }
+
+    function elementoDesabilitado(el) {
+        if (!el) return true;
+
+        const alvo = obterElementoClicavel(el);
+        const classe = normalizarTexto(`${alvo?.className || ''} ${alvo?.parentElement?.className || ''}`);
+
+        return Boolean(
+            alvo?.disabled ||
+            alvo?.getAttribute?.('aria-disabled') === 'true' ||
+            alvo?.getAttribute?.('tabindex') === '-1' && /disabled|desabilitado/.test(classe) ||
+            /button--disabled|pagination.*disabled/.test(classe) ||
+            alvo?.closest?.('[aria-disabled="true"], .andes-pagination__button--disabled, [disabled]')
+        );
+    }
+
+    async function aguardarTrocaPagina(assinaturaAnterior, urlAnterior) {
+        const inicio = Date.now();
+        let urlMudou = false;
+
+        while (Date.now() - inicio < 30000) {
+            await aguardar(450);
+            if (window.location.href !== urlAnterior) urlMudou = true;
+
+            const itensAtuais = coletarItensDomAtuais();
+            const assinaturaAtual = obterAssinaturaItens(itensAtuais);
+
+            // A URL pode mudar antes de o React trocar os itens da tabela.
+            // Por isso, somente confirma a nova página quando os IDs também mudarem.
+            if (assinaturaAtual && assinaturaAtual !== assinaturaAnterior) {
+                await aguardar(700);
+                return true;
+            }
+        }
+
+        console.warn('A próxima página não terminou de carregar.', {
+            urlAnterior,
+            urlAtual: window.location.href,
+            urlMudou
+        });
+        return false;
+    }
+
+    async function acionarProximaPagina(proxima, assinaturaAnterior) {
+        const clicavel = obterElementoClicavel(proxima);
+        if (!clicavel || elementoDesabilitado(clicavel)) return false;
+
+        clicavel.scrollIntoView({ block: 'center', behavior: 'auto' });
+        await aguardar(300);
+
+        const urlAnterior = window.location.href;
+        const assinaturaDomAntesClique = obterAssinaturaItens(coletarItensDomAtuais()) || assinaturaAnterior;
+        clicavel.click();
+        return aguardarTrocaPagina(assinaturaDomAntesClique, urlAnterior);
+    }
+
+    async function coletarTodasPaginasViaDom() {
+        const mapa = new Map();
+        const assinaturas = new Set();
+        let paginasLidas = 0;
+        let motivoParada = 'limite de segurança atingido';
+
+        for (let pagina = 1; pagina <= 300; pagina++) {
+            extractBtn.innerText = `⏳ Lendo tela ${pagina} de todas as páginas...`;
+            window.scrollTo({ top: 0, behavior: 'auto' });
+            await aguardar(700);
+
+            const itens = await coletarPaginaViaDom();
+            const assinatura = obterAssinaturaItens(itens);
+
+            if (!assinatura) {
+                motivoParada = 'nenhum anúncio visível na página';
+                break;
+            }
+
+            if (assinaturas.has(assinatura)) {
+                motivoParada = 'a página anterior foi repetida';
+                break;
+            }
+
+            assinaturas.add(assinatura);
+            paginasLidas++;
+            itens.forEach(item => mapa.set(item['Id no canal'], item));
+
+            console.log(`[Extrator ML] Tela ${pagina}: ${itens.length} anúncio(s). Total único: ${mapa.size}.`);
+
+            const proxima = localizarBotaoProximaPagina();
+            if (!proxima) {
+                motivoParada = 'botão de próxima página não encontrado';
+                break;
+            }
+
+            if (elementoDesabilitado(proxima)) {
+                motivoParada = 'última página alcançada';
+                break;
+            }
+
+            const trocou = await acionarProximaPagina(proxima, assinatura);
+            if (!trocou) {
+                motivoParada = 'a próxima página não carregou dentro do tempo limite';
+                break;
+            }
+        }
+
+        console.log(`[Extrator ML] Paginação encerrada: ${paginasLidas} página(s); motivo: ${motivoParada}.`);
+
+        return {
+            itens: Array.from(mapa.values()),
+            paginasLidas,
+            motivoParada
+        };
+    }
+
+    async function enriquecerComApiPublica(lista) {
+        const mapa = new Map(lista.map(item => [item['Id no canal'], { ...item }]));
+        const ids = Array.from(mapa.keys()).filter(id => /^MLB\d+$/i.test(id));
+
+        for (let i = 0; i < ids.length; i += 20) {
+            const lote = ids.slice(i, i + 20);
+
+            try {
+                const url = `https://api.mercadolibre.com/items?ids=${lote.join(',')}&attributes=id,title,price,permalink,listing_type_id,seller_custom_field,variations`;
+                const resposta = await fetch(url, {
+                    method: 'GET',
+                    credentials: 'omit',
+                    cache: 'no-store',
+                    headers: { accept: 'application/json' }
+                });
+
+                if (!resposta.ok) continue;
+                const json = await resposta.json();
+                if (!Array.isArray(json)) continue;
+
+                for (const entrada of json) {
+                    const body = entrada?.body || entrada;
+                    const id = textoSeguro(body?.id).toUpperCase();
+                    if (!id || !mapa.has(id)) continue;
+
+                    const item = mapa.get(id);
+                    if (body?.title) item['Título'] = textoSeguro(body.title);
+                    if (body?.permalink) item['Link'] = body.permalink;
+
+                    if (!item['Codigo interno']) {
+                        const skus = [
+                            body?.seller_custom_field,
+                            ...(Array.isArray(body?.variations)
+                                ? body.variations.map(v => v?.seller_custom_field)
+                                : [])
+                        ].map(textoSeguro).filter(Boolean);
+
+                        item['Codigo interno'] = Array.from(new Set(skus)).join(' | ');
+                    }
+
+                    const tipo = mapearListingType(body?.listing_type_id);
+                    if (tipo) item['Canal'] = montarCanalFinal('Mercado Livre Principal', tipo);
+                }
+            } catch (err) {
+                console.warn('Não foi possível enriquecer o lote pela API pública:', err);
+            }
+
+            extractBtn.innerText = `⏳ Completando dados ${Math.min(i + 20, ids.length)}/${ids.length}...`;
+            await aguardar(150);
+        }
+
+        return Array.from(mapa.values());
+    }
+
+    function deduplicarPorIdCanal(lista) {
+        const mapa = new Map();
+
+        for (const item of lista) {
+            if (!item || !item['Id no canal']) continue;
+
+            const chave = item['Id no canal'];
+            const existente = mapa.get(chave);
+
+            if (!existente) {
+                mapa.set(chave, item);
+                continue;
+            }
+
+            const canalAtual = item['Canal'] || '';
+            const canalExistente = existente['Canal'] || '';
+
+            const atualMaisEspecifico =
+                canalAtual.includes('Premium') || canalAtual.includes('Clássico');
+
+            const existenteMaisEspecifico =
+                canalExistente.includes('Premium') || canalExistente.includes('Clássico');
+
+            if (atualMaisEspecifico && !existenteMaisEspecifico) {
+                mapa.set(chave, item);
+            }
+        }
+
+        return Array.from(mapa.values());
+    }
+
+    function ajustarLarguraColunas(ws, ordemColunas, rows) {
+        // Evita Math.max(...arrayGrande), que pode estourar o limite de argumentos
+        // quando a conta possui muitos anúncios.
+        ws['!cols'] = ordemColunas.map(col => {
+            let maxData = String(col).length;
+
+            for (const row of rows) {
+                const tamanho = String(row?.[col] ?? '').length;
+                if (tamanho > maxData) maxData = tamanho;
+            }
+
+            return { wch: Math.min(maxData + 2, 60) };
+        });
+    }
+
+    function obterBibliotecaXlsx() {
+        const biblioteca =
+            (typeof XLSX !== 'undefined' && XLSX) ||
+            window.XLSX;
+
+        if (
+            !biblioteca ||
+            !biblioteca.utils ||
+            typeof biblioteca.utils.json_to_sheet !== 'function' ||
+            typeof biblioteca.utils.book_new !== 'function' ||
+            typeof biblioteca.write !== 'function'
+        ) {
+            throw new Error(
+                'A biblioteca XLSX não foi carregada. Abra o Tampermonkey, ' +
+                'salve novamente o script e atualize a página de Anúncios.'
+            );
+        }
+
+        return biblioteca;
+    }
+
+    function baixarWorkbookXlsx(biblioteca, workbook, nomeArquivo) {
+        const bytes = biblioteca.write(workbook, {
+            bookType: 'xlsx',
+            type: 'array',
+            compression: true
+        });
+
+        const blob = new Blob([bytes], {
+            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        });
+
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = nomeArquivo;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+
+        setTimeout(() => {
+            URL.revokeObjectURL(url);
+            link.remove();
+        }, 1500);
+    }
+
+    // =========================
+    // Extração principal
+    // =========================
+    async function executarExtracao() {
+        extractBtn.disabled = true;
+        scheduleBtn.disabled = true;
+        extractBtn.style.background = '#6b7280';
+
+        let todosResultados = [];
+        let paginaAtual = 1;
+        let continuar = true;
+        const assinaturasApi = new Set();
+        let paginasLidasDom = 0;
+        let motivoParadaDom = '';
+
+        // Primeiro tenta a API interna. Ela costuma fornecer dados mais completos,
+        // mas em algumas contas aceita apenas a primeira página.
+        while (continuar && paginaAtual <= 300) {
+            extractBtn.innerText = `⏳ Consultando API — página ${paginaAtual}...`;
+            extractBtn.style.background = '#ff9900';
+
+            try {
+                const resultado = await buscarPagina(paginaAtual);
+
+                if (!resultado || !resultado.json) {
+                    console.warn(`Nenhum JSON válido encontrado para a página ${paginaAtual}.`);
+                    break;
+                }
+
+                const json = resultado.json;
+
+                const brick =
+                    json?.data?.floxEvent?.data?.brick ||
+                    json?.data?.brick ||
+                    json?.brick ||
+                    json;
+
+                const state = flattenBricks(brick, {});
+                let mlbs = getRowIdsFromState(state);
+
+                if (!mlbs.length) {
+                    mlbs = Array.from(coletarMlbsProfundos(json));
+                }
+
+                mlbs = Array.from(new Set(mlbs.map(id => textoSeguro(id).toUpperCase()).filter(Boolean)));
+
+                if (!mlbs.length) {
+                    console.log(`Página ${paginaAtual} retornou vazia. Fim da extração pela API.`);
+                    break;
+                }
+
+                const assinaturaApi = mlbs.slice().sort().join('|');
+                if (assinaturasApi.has(assinaturaApi)) {
+                    console.warn(`A API repetiu os anúncios na página ${paginaAtual}; a leitura continuará pela paginação da tela.`);
+                    break;
+                }
+                assinaturasApi.add(assinaturaApi);
+
+                const mapaDomOrdem = paginaAtual === 1
+                    ? capturarMapaDomPorOrdem(mlbs)
+                    : new Map();
+
+                const resultadosPagina = mlbs
+                    .map(mlb => parseItem(mlb, state, mapaDomOrdem, json))
+                    .filter(Boolean);
+
+                todosResultados = todosResultados.concat(resultadosPagina);
+                console.log(`[Extrator ML] API página ${paginaAtual}: ${resultadosPagina.length} anúncio(s).`);
+
+                paginaAtual++;
+                await aguardar(650);
+            } catch (e) {
+                console.error(`Falha técnica na página ${paginaAtual}.`, e);
+                continuar = false;
+            }
+        }
+
+        todosResultados = deduplicarPorIdCanal(todosResultados);
+
+        // Esta etapa agora é executada sempre. Na versão anterior ela só rodava
+        // quando a API retornava zero itens; por isso, quando a API entregava apenas
+        // a página 1, as demais páginas nunca eram abertas.
+        extractBtn.innerText = '⏳ Percorrendo todas as páginas da tela...';
+
+        try {
+            const resultadoDom = await coletarTodasPaginasViaDom();
+            paginasLidasDom = resultadoDom.paginasLidas;
+            motivoParadaDom = resultadoDom.motivoParada;
+            todosResultados = todosResultados.concat(resultadoDom.itens);
+            todosResultados = deduplicarPorIdCanal(todosResultados);
+        } catch (err) {
+            console.error('Falha na paginação pela tela:', err);
+            motivoParadaDom = err instanceof Error ? err.message : String(err);
+        }
+
+        if (todosResultados.length) {
+            todosResultados = await enriquecerComApiPublica(todosResultados);
+            todosResultados = deduplicarPorIdCanal(todosResultados);
+        }
+
+        extractBtn.innerText = paginasLidasDom > 0
+            ? `✅ ${todosResultados.length} anúncios / ${paginasLidasDom} página(s)`
+            : `✅ ${todosResultados.length} Anúncios Baixados!`;
+        extractBtn.style.background = '#107c41';
+
+        if (!todosResultados.length) {
+            alert(
+                'Nenhum anúncio foi encontrado.\n\n' +
+                'Confirme que você está logado e que a página de Anúncios terminou de carregar. ' +
+                'Depois, atualize a página e execute novamente.\n\n' +
+                `Paginação: ${motivoParadaDom || 'não iniciada'}.`
+            );
+        }
+
+        try {
+            const ordemColunas = [
+                'Id no canal',
+                'Codigo interno',
+                'Canal',
+                'Título',
+                'Preço',
+                'Link'
+            ];
+
+            const dadosOrdenados = todosResultados.map(item => {
+                const novo = {};
+                ordemColunas.forEach(col => {
+                    novo[col] = item[col] ?? '';
+                });
+                return novo;
+            });
+
+            const bibliotecaXlsx = obterBibliotecaXlsx();
+            const ws = bibliotecaXlsx.utils.json_to_sheet(dadosOrdenados, { header: ordemColunas });
+            ajustarLarguraColunas(ws, ordemColunas, dadosOrdenados);
+
+            const wb = bibliotecaXlsx.utils.book_new();
+            bibliotecaXlsx.utils.book_append_sheet(wb, ws, 'Financeiro');
+
+            baixarWorkbookXlsx(bibliotecaXlsx, wb, 'Relatorio_Financeiro.xlsx');
+        } catch (err) {
+            console.error('Erro ao gerar XLSX:', err);
+
+            const detalhes = err instanceof Error
+                ? `${err.name}: ${err.message}`
+                : String(err);
+
+            alert(
+                'Erro ao tentar gerar o arquivo.\n\n' +
+                `Detalhes técnicos: ${detalhes}`
+            );
+        }
+
+        setTimeout(() => {
+            extractBtn.innerText = '📊 Extrair Financeiro (XLSX)';
+            extractBtn.style.background = '#107c41';
+            extractBtn.disabled = false;
+            scheduleBtn.disabled = false;
+            atualizarStatusAgendamento();
+        }, 3000);
+    }
+
+    // =========================
+    // Eventos
+    // =========================
+    extractBtn.onclick = executarExtracao;
+
+    saveBtn.onclick = () => {
+        const timeValue = timeInput.value;
+        const days = obterDiasSelecionadosDoFormulario();
+
+        if (!timeValue) {
+            alert('Selecione um horário para o agendamento.');
+            return;
+        }
+
+        if (!days.length) {
+            alert('Selecione pelo menos um dia da semana.');
+            return;
+        }
+
+        const config = { time: timeValue, days };
+        const proximaExecucao = calcularProximaExecucao(config);
+
+        if (!proximaExecucao) {
+            alert('Não foi possível calcular a próxima execução.');
+            return;
+        }
+
+        salvarAgendamento(config);
+        programarExecucao();
+        atualizarStatusAgendamento();
+        panel.style.display = 'none';
+
+        alert(
+            `Extração agendada.\n\nDias: ${nomesDiasSelecionados(days)}\nHorário: ${timeValue}\nPróxima execução: ${proximaExecucao.toLocaleString('pt-BR')}`
+        );
+    };
+
+    cancelBtn.onclick = () => {
+        limparAgendamento();
+        alert('Agendamento cancelado.');
+    };
+
+    // =========================
+    // Inicialização
+    // =========================
+    (function init() {
+        timeInput.value = '08:00';
+        atualizarStatusAgendamento();
+        programarExecucao();
+        setInterval(atualizarStatusAgendamento, 30000);
+    })();
+})();
